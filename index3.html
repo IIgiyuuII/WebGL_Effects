@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <title>Бенгальский огонь</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: black; }
+        canvas { display: block; }
+    </style>
+</head>
+<body>
+    <canvas id="canvas"></canvas>
+    
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/gl-matrix/2.8.1/gl-matrix-min.js"></script>
+    
+    <script id="vs-spark" type="x-shader/x-vertex">
+        attribute vec3 a_position;
+        uniform mat4 u_mvMatrix;
+        uniform mat4 u_pMatrix;
+        uniform float u_pointSize;
+        void main() {
+            vec4 mvPos = u_mvMatrix * vec4(a_position, 1.0);
+            gl_PointSize = u_pointSize * (300.0 / (-mvPos.z));
+            gl_Position = u_pMatrix * mvPos;
+        }
+    </script>
+    
+    <script id="fs-spark" type="x-shader/x-fragment">
+        precision mediump float;
+        uniform sampler2D u_texture;
+        void main() {
+            vec4 texColor = texture2D(u_texture, gl_PointCoord);
+            texColor.rgb *= 1.5;
+            texColor.g *= 0.6;
+            texColor.b *= 0.4;
+            gl_FragColor = texColor;
+        }
+    </script>
+    
+    <script id="vs-line" type="x-shader/x-vertex">
+        attribute vec3 a_position;
+        attribute vec3 a_color;
+        uniform mat4 u_mvMatrix;
+        uniform mat4 u_pMatrix;
+        varying vec3 v_color;
+        void main() {
+            v_color = a_color;
+            gl_Position = u_pMatrix * u_mvMatrix * vec4(a_position, 1.0);
+        }
+    </script>
+    
+    <script id="fs-line" type="x-shader/x-fragment">
+        precision mediump float;
+        varying vec3 v_color;
+        void main() {
+            gl_FragColor = vec4(v_color, 0.85);
+        }
+    </script>
+    
+    <script>
+        const canvas = document.getElementById('canvas');
+        const gl = canvas.getContext('webgl');
+        
+        
+        const CONFIG = {
+            SPARK_COUNT: 300,
+            POINT_SIZE: 2,
+            SPEED: 1.2,
+            RADIUS_MIN: 2.5,
+            RADIUS_MAX: 5.5,
+            TRAIL_LENGTH: 2.2
+        };
+        
+        
+        function resize() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            gl.viewport(0, 0, canvas.width, canvas.height);
+        }
+        window.addEventListener('resize', resize);
+        resize();
+        
+        function createShader(src, type) {
+            const shader = gl.createShader(type);
+            gl.shaderSource(shader, src);
+            gl.compileShader(shader);
+            if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+                console.error(gl.getShaderInfoLog(shader));
+            }
+            return shader;
+        }
+        
+        function createProgram(vsId, fsId) {
+            const vs = createShader(document.getElementById(vsId).textContent, gl.VERTEX_SHADER);
+            const fs = createShader(document.getElementById(fsId).textContent, gl.FRAGMENT_SHADER);
+            const prog = gl.createProgram();
+            gl.attachShader(prog, vs);
+            gl.attachShader(prog, fs);
+            gl.linkProgram(prog);
+            return prog;
+        }
+        
+        const sparkProg = createProgram('vs-spark', 'fs-spark');
+        const lineProg = createProgram('vs-line', 'fs-line');
+        
+        
+        const texture = gl.createTexture();
+        const img = new Image();
+        img.src = 'spark2.png';
+        img.onload = () => {
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+            gl.generateMipmap(gl.TEXTURE_2D);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        };
+        
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+        gl.enable(gl.DEPTH_TEST);
+        
+        const COUNT = CONFIG.SPARK_COUNT;
+        const positions = new Float32Array(COUNT * 3);
+        const vx = new Float32Array(COUNT);
+        const vy = new Float32Array(COUNT);
+        const vz = new Float32Array(COUNT);
+        const maxX = new Float32Array(COUNT);
+        const maxY = new Float32Array(COUNT);
+        const maxZ = new Float32Array(COUNT);
+        
+        for (let i = 0; i < COUNT; i++) {
+            const phi = Math.acos(2 * Math.random() - 1);
+            const theta = 2 * Math.PI * Math.random();
+            const r = CONFIG.RADIUS_MIN + Math.random() * (CONFIG.RADIUS_MAX - CONFIG.RADIUS_MIN);
+            maxX[i] = Math.sin(phi) * Math.cos(theta) * r;
+            maxY[i] = Math.sin(phi) * Math.sin(theta) * r;
+            maxZ[i] = Math.cos(phi) * r;
+            
+            const mult = (100 + Math.random() * 150) / CONFIG.SPEED;
+            vx[i] = maxX[i] / mult;
+            vy[i] = maxY[i] / mult;
+            vz[i] = maxZ[i] / mult;
+            
+            const offset = Math.random();
+            positions[i*3] = maxX[i] * offset;
+            positions[i*3+1] = maxY[i] * offset;
+            positions[i*3+2] = maxZ[i] * offset;
+        }
+        
+        const sparkBuf = gl.createBuffer();
+        const linePosBuf = gl.createBuffer();
+        const lineColorBuf = gl.createBuffer();
+        const lineVertices = new Float32Array(COUNT * 2 * 3);
+        const lineColors = new Float32Array(COUNT * 2 * 3);
+        
+        gl.useProgram(sparkProg);
+        const sparkPosAttr = gl.getAttribLocation(sparkProg, 'a_position');
+        const sparkMV = gl.getUniformLocation(sparkProg, 'u_mvMatrix');
+        const sparkP = gl.getUniformLocation(sparkProg, 'u_pMatrix');
+        const sparkTex = gl.getUniformLocation(sparkProg, 'u_texture');
+        const sparkPointSize = gl.getUniformLocation(sparkProg, 'u_pointSize');
+        
+        gl.useProgram(lineProg);
+        const linePosAttr = gl.getAttribLocation(lineProg, 'a_position');
+        const lineColorAttr = gl.getAttribLocation(lineProg, 'a_color');
+        const lineMV = gl.getUniformLocation(lineProg, 'u_mvMatrix');
+        const lineP = gl.getUniformLocation(lineProg, 'u_pMatrix');
+        
+        const mv = mat4.create();
+        const proj = mat4.create();
+        
+        let angleX = 0.5, angleY = 0.6, dist = 9;
+        let lastX = 0, lastY = 0, drag = false;
+        
+        canvas.onmousedown = (e) => { drag = true; lastX = e.clientX; lastY = e.clientY; };
+        window.onmouseup = () => { drag = false; };
+        window.onmousemove = (e) => {
+            if (drag) {
+                angleX += (e.clientX - lastX) * 0.01;
+                angleY += (e.clientY - lastY) * 0.01;
+                angleY = Math.max(-1.4, Math.min(1.4, angleY));
+                lastX = e.clientX;
+                lastY = e.clientY;
+            }
+        };
+        canvas.onwheel = (e) => { dist += e.deltaY * 0.02; dist = Math.max(4, Math.min(14, dist)); };
+        
+        let lastTime = performance.now();
+        
+        function animate() {
+            const now = performance.now();
+            let dt = (now - lastTime) / 1000;
+            if (dt > 0.03) dt = 0.03;
+            lastTime = now;
+            
+            for (let i = 0; i < COUNT; i++) {
+                positions[i*3] += vx[i] * dt * 60;
+                positions[i*3+1] += vy[i] * dt * 60;
+                positions[i*3+2] += vz[i] * dt * 60;
+                
+                if (Math.abs(positions[i*3]) > Math.abs(maxX[i]) ||
+                    Math.abs(positions[i*3+1]) > Math.abs(maxY[i]) ||
+                    Math.abs(positions[i*3+2]) > Math.abs(maxZ[i])) {
+                    
+                    const phi = Math.acos(2 * Math.random() - 1);
+                    const theta = 2 * Math.PI * Math.random();
+                    const r = CONFIG.RADIUS_MIN + Math.random() * (CONFIG.RADIUS_MAX - CONFIG.RADIUS_MIN);
+                    maxX[i] = Math.sin(phi) * Math.cos(theta) * r;
+                    maxY[i] = Math.sin(phi) * Math.sin(theta) * r;
+                    maxZ[i] = Math.cos(phi) * r;
+                    
+                    const mult = (100 + Math.random() * 150) / CONFIG.SPEED;
+                    vx[i] = maxX[i] / mult;
+                    vy[i] = maxY[i] / mult;
+                    vz[i] = maxZ[i] / mult;
+                    
+                    positions[i*3] = 0;
+                    positions[i*3+1] = 0;
+                    positions[i*3+2] = 0;
+                }
+                
+                const x = positions[i*3];
+                const y = positions[i*3+1];
+                const z = positions[i*3+2];
+                const len = Math.hypot(x, y, z);
+                
+                lineVertices[i*6] = x;
+                lineVertices[i*6+1] = y;
+                lineVertices[i*6+2] = z;
+                
+                const nx = len > 0.01 ? x / len : 0;
+                const ny = len > 0.01 ? y / len : 0;
+                const nz = len > 0.01 ? z / len : 0;
+                const trail = CONFIG.TRAIL_LENGTH;
+                
+                lineVertices[i*6+3] = x - nx * trail;
+                lineVertices[i*6+4] = y - ny * trail;
+                lineVertices[i*6+5] = z - nz * trail;
+                
+                const t = Math.min(1, len / 6);
+                lineColors[i*6] = 1.0;
+                lineColors[i*6+1] = 0.3 + t * 0.5;
+                lineColors[i*6+2] = 0.1;
+                lineColors[i*6+3] = 1.0;
+                lineColors[i*6+4] = 0.6 + t * 0.4;
+                lineColors[i*6+5] = 0.15;
+            }
+            
+            gl.bindBuffer(gl.ARRAY_BUFFER, sparkBuf);
+            gl.bufferData(gl.ARRAY_BUFFER, positions, gl.DYNAMIC_DRAW);
+            
+            gl.bindBuffer(gl.ARRAY_BUFFER, linePosBuf);
+            gl.bufferData(gl.ARRAY_BUFFER, lineVertices, gl.DYNAMIC_DRAW);
+            gl.bindBuffer(gl.ARRAY_BUFFER, lineColorBuf);
+            gl.bufferData(gl.ARRAY_BUFFER, lineColors, gl.DYNAMIC_DRAW);
+            
+            mat4.perspective(proj, 45 * Math.PI / 180, canvas.width / canvas.height, 0.3, 30);
+            const eyeX = Math.sin(angleX) * Math.cos(angleY) * dist;
+            const eyeY = Math.sin(angleY) * dist;
+            const eyeZ = Math.cos(angleX) * Math.cos(angleY) * dist;
+            mat4.lookAt(mv, [eyeX, eyeY, eyeZ], [0, 0, 0], [0, 1, 0]);
+            
+            gl.useProgram(lineProg);
+            gl.uniformMatrix4fv(lineP, false, proj);
+            gl.uniformMatrix4fv(lineMV, false, mv);
+            gl.bindBuffer(gl.ARRAY_BUFFER, linePosBuf);
+            gl.enableVertexAttribArray(linePosAttr);
+            gl.vertexAttribPointer(linePosAttr, 3, gl.FLOAT, false, 0, 0);
+            gl.bindBuffer(gl.ARRAY_BUFFER, lineColorBuf);
+            gl.enableVertexAttribArray(lineColorAttr);
+            gl.vertexAttribPointer(lineColorAttr, 3, gl.FLOAT, false, 0, 0);
+            gl.drawArrays(gl.LINES, 0, COUNT * 2);
+            
+            gl.useProgram(sparkProg);
+            gl.uniformMatrix4fv(sparkP, false, proj);
+            gl.uniformMatrix4fv(sparkMV, false, mv);
+            gl.uniform1f(sparkPointSize, CONFIG.POINT_SIZE);
+            gl.uniform1i(sparkTex, 0);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            gl.bindBuffer(gl.ARRAY_BUFFER, sparkBuf);
+            gl.enableVertexAttribArray(sparkPosAttr);
+            gl.vertexAttribPointer(sparkPosAttr, 3, gl.FLOAT, false, 0, 0);
+            gl.drawArrays(gl.POINTS, 0, COUNT);
+            
+            requestAnimationFrame(animate);
+        }
+        
+        animate();
+    </script>
+</body>
+</html>

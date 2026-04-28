@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <title>Дождь с ветром — WebGL + glMatrix</title>
+    <style>
+        body { margin:0; overflow:hidden; background:#000; font-family:monospace; }
+        #info { position:absolute; top:20px; left:20px; background:rgba(0,0,0,0.5); padding:10px 20px; border-radius:8px; color:#fff; border-left:4px solid #4af; z-index:10; }
+        #controls { position:absolute; bottom:30px; left:50%; transform:translateX(-50%); display:flex; gap:10px; z-index:10; }
+        button { padding:10px 20px; border:none; border-radius:30px; cursor:pointer; font-weight:bold; background:#333; color:#fff; }
+        button.active { background:#4af; color:#000; }
+        #fps-panel { position:absolute; bottom:30px; right:20px; color:#0f0; background:rgba(0,0,0,0.5); padding:8px 16px; border-radius:8px; z-index:10; }
+        #graph-container { position:absolute; top:130px; right:20px; width:280px; height:160px; background:rgba(10,10,20,0.8); border-radius:8px; padding:8px; z-index:10; border:1px solid #446; }
+        canvas { display: block; }
+    </style>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/gl-matrix/2.8.1/gl-matrix-min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+</head>
+<body>
+    <div id="info">
+        <h2>🌧️ Дождь с ветром</h2>
+        <p>Частиц: 5000 | <span id="mode">Инстансинг ВКЛ</span></p>
+    </div>
+    <div id="fps-panel">
+        FPS: <span id="fps-value">--</span><br>
+        <span style="font-size:11px; color:#aaa;">Мин: <span id="fps-min">--</span> Макс: <span id="fps-max">--</span></span>
+    </div>
+    <div id="graph-container"><canvas id="fps-chart"></canvas></div>
+    <div id="controls">
+        <button id="on" class="active"> Инстансинг ВКЛ</button>
+        <button id="off"> Инстансинг ВЫКЛ</button>
+    </div>
+
+    <canvas id="glcanvas"></canvas>
+
+    <script>
+    (function() {
+        
+        const COUNT = 5000;
+        const WIND_X = 4.0;
+        const WIND_Y = -8.0;
+        const WIND_Z = 2.0;
+        const WIND_ANGLE_Z = 0.25;
+        const WIND_ANGLE_Y = -0.35;
+
+        
+        const canvas = document.getElementById('glcanvas');
+        const gl = canvas.getContext('webgl', { antialias: true, alpha: false });
+        if (!gl) { alert('WebGL не поддерживается'); return; }
+
+        const instancedExt = gl.getExtension('ANGLE_instanced_arrays');
+        if (!instancedExt) { alert('ANGLE_instanced_arrays не поддерживается'); return; }
+
+        function resizeCanvas() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            gl.viewport(0, 0, canvas.width, canvas.height);
+        }
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+
+        
+        const vsSource = `
+            attribute vec2 a_position;
+            attribute mat4 a_instanceMatrix;
+            varying vec2 v_texcoord;
+            uniform mat4 u_viewMatrix;
+            uniform mat4 u_projectionMatrix;
+            uniform mat4 u_modelMatrix;
+            uniform bool u_useInstance;
+            void main() {
+                mat4 model = u_useInstance ? a_instanceMatrix : u_modelMatrix;
+                vec4 worldPos = model * vec4(a_position, 0.0, 1.0);
+                gl_Position = u_projectionMatrix * u_viewMatrix * worldPos;
+                
+                v_texcoord = a_position / vec2(0.15, 0.7) + 0.7;
+            }
+        `;
+        const fsSource = `
+            precision mediump float;
+            varying vec2 v_texcoord;
+            uniform sampler2D u_texture;
+            void main() {
+                vec4 tex = texture2D(u_texture, v_texcoord);
+                gl_FragColor = tex;
+            }
+        `;
+
+        function compileShader(type, source) {
+            const shader = gl.createShader(type);
+            gl.shaderSource(shader, source);
+            gl.compileShader(shader);
+            if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+                console.error(gl.getShaderInfoLog(shader));
+                gl.deleteShader(shader);
+                return null;
+            }
+            return shader;
+        }
+        const vertShader = compileShader(gl.VERTEX_SHADER, vsSource);
+        const fragShader = compileShader(gl.FRAGMENT_SHADER, fsSource);
+        const program = gl.createProgram();
+        gl.attachShader(program, vertShader);
+        gl.attachShader(program, fragShader);
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+            console.error(gl.getProgramInfoLog(program));
+            return;
+        }
+        gl.useProgram(program);
+
+        const aPosition = gl.getAttribLocation(program, 'a_position');
+        const aInstanceMatrix = gl.getAttribLocation(program, 'a_instanceMatrix');
+        const uViewMatrix = gl.getUniformLocation(program, 'u_viewMatrix');
+        const uProjectionMatrix = gl.getUniformLocation(program, 'u_projectionMatrix');
+        const uModelMatrix = gl.getUniformLocation(program, 'u_modelMatrix');
+        const uUseInstance = gl.getUniformLocation(program, 'u_useInstance');
+        const uTexture = gl.getUniformLocation(program, 'u_texture');
+
+        
+        const halfW = 0.075, halfH = 0.35;
+        const quadVertices = new Float32Array([
+            -halfW, -halfH,
+             halfW, -halfH,
+            -halfW,  halfH,
+             halfW,  halfH
+        ]);
+        const quadBuffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, quadVertices, gl.STATIC_DRAW);
+
+       
+        function createDropTexture() {
+            const texCanvas = document.createElement('canvas');
+            texCanvas.width = 16;
+            texCanvas.height = 32;
+            const ctx = texCanvas.getContext('2d');
+            ctx.fillStyle = '#88aaff';
+            ctx.beginPath();
+            ctx.ellipse(8, 24, 3, 10, 0, 0, Math.PI * 2);
+            ctx.fill();
+            const imageData = ctx.getImageData(0, 0, 16, 32);
+            for (let i = 0; i < imageData.data.length; i += 4) {
+                if (imageData.data[i] === 0) {
+                    imageData.data[i + 3] = 0;
+                } else {
+                    imageData.data[i + 3] = 180;
+                }
+            }
+            ctx.putImageData(imageData, 0, 0);
+
+            const texture = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, texCanvas);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            return texture;
+        }
+        const dropTex = createDropTexture();
+
+        
+        const viewMatrix = mat4.create();
+        const projMatrix = mat4.create();
+        mat4.lookAt(viewMatrix,
+            vec3.fromValues(-5, 8, 22),
+            vec3.fromValues(2, 5, 0),
+            vec3.fromValues(0, 1, 0));
+        function updateProjection() {
+            const aspect = canvas.width / canvas.height;
+            mat4.perspective(projMatrix, Math.PI / 3, aspect, 0.1, 1000);
+        }
+        updateProjection();
+        window.addEventListener('resize', updateProjection);
+
+        
+        const positions = [];
+        for (let i = 0; i < COUNT; i++) {
+            positions.push({
+                x: (Math.random() - 0.5) * 35,
+                y: Math.random() * 22,
+                z: (Math.random() - 0.5) * 25
+            });
+        }
+
+        
+        let fpsHistory = [];
+        const MAX_SAMPLES = 60;
+        let fpsMin = 60, fpsMax = 60;
+        let frameCount = 0, lastFpsTime = performance.now();
+
+        const chartCtx = document.getElementById('fps-chart').getContext('2d');
+        const fpsChart = new Chart(chartCtx, {
+            type: 'line',
+            data: {
+                labels: [],
+                datasets: [{
+                    label: 'FPS',
+                    data: [],
+                    borderColor: '#4af',
+                    backgroundColor: 'rgba(68,170,255,0.1)',
+                    tension: 0.3,
+                    fill: true
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                animation: false,
+                scales: { y: { min: 0, max: 150 } },
+                plugins: { legend: { display: false } }
+            }
+        });
+
+        function updateFPS(now) {
+            frameCount++;
+            const delta = now - lastFpsTime;
+            if (delta >= 500) {
+                const fps = frameCount * 1000 / delta;
+                fpsMin = Math.min(fpsMin, fps);
+                fpsMax = Math.max(fpsMax, fps);
+                document.getElementById('fps-value').textContent = fps.toFixed(0);
+                document.getElementById('fps-min').textContent = fpsMin.toFixed(0);
+                document.getElementById('fps-max').textContent = fpsMax.toFixed(0);
+                fpsHistory.push(fps);
+                if (fpsHistory.length > MAX_SAMPLES) fpsHistory.shift();
+                fpsChart.data.labels = fpsHistory.map((_, i) => i);
+                fpsChart.data.datasets[0].data = fpsHistory;
+                fpsChart.update();
+                frameCount = 0;
+                lastFpsTime = now;
+            }
+        }
+
+        
+        let currentUpdateFn, currentDrawFn;
+        let useInstancing = true;
+        const instanceMatrices = new Float32Array(COUNT * 16);
+        let instanceBuffer = null;
+
+        
+        function setupInstanceAttributes(enable) {
+            for (let i = 0; i < 4; i++) {
+                const loc = aInstanceMatrix + i;
+                if (enable) {
+                    gl.enableVertexAttribArray(loc);
+                    instancedExt.vertexAttribDivisorANGLE(loc, 1);
+                } else {
+                    gl.disableVertexAttribArray(loc);
+                    instancedExt.vertexAttribDivisorANGLE(loc, 0);
+                }
+            }
+        }
+
+        function setupInstancingMode() {
+            instanceBuffer = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
+            gl.bufferData(gl.ARRAY_BUFFER, instanceMatrices, gl.DYNAMIC_DRAW);
+
+            const bytesPerMatrix = 4 * 16;
+            for (let i = 0; i < 4; i++) {
+                const loc = aInstanceMatrix + i;
+                gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, bytesPerMatrix, i * 16);
+            }
+            setupInstanceAttributes(true);
+
+            currentUpdateFn = function(dt) {
+                for (let i = 0; i < COUNT; i++) {
+                    const p = positions[i];
+                    p.x += WIND_X * dt;
+                    p.y += WIND_Y * dt;
+                    p.z += WIND_Z * dt;
+
+                    if (p.y < -2 || p.x > 20 || p.z > 15 || p.z < -15) {
+                        p.x = (Math.random() - 0.5) * 25 - 8;
+                        p.y = 18 + Math.random() * 8;
+                        p.z = (Math.random() - 0.5) * 20;
+                    }
+
+                    
+                    const mat = mat4.create();
+                    mat4.translate(mat, mat, vec3.fromValues(p.x, p.y, p.z));
+                    mat4.rotateY(mat, mat, WIND_ANGLE_Y); 
+                    mat4.rotateZ(mat, mat, WIND_ANGLE_Z); 
+                    instanceMatrices.set(mat, i * 16);
+                }
+                gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
+                gl.bufferSubData(gl.ARRAY_BUFFER, 0, instanceMatrices);
+            };
+
+            currentDrawFn = function() {
+                gl.uniform1i(uUseInstance, 1);
+                gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
+                instancedExt.drawArraysInstancedANGLE(gl.TRIANGLE_STRIP, 0, 4, COUNT);
+            };
+        }
+
+        function setupNonInstancingMode() {
+            setupInstanceAttributes(false);
+
+            currentUpdateFn = function(dt) {
+                for (let i = 0; i < COUNT; i++) {
+                    const p = positions[i];
+                    p.x += WIND_X * dt;
+                    p.y += WIND_Y * dt;
+                    p.z += WIND_Z * dt;
+
+                    if (p.y < -2 || p.x > 20 || p.z > 15 || p.z < -15) {
+                        p.x = (Math.random() - 0.5) * 25 - 8;
+                        p.y = 18 + Math.random() * 8;
+                        p.z = (Math.random() - 0.5) * 20;
+                    }
+                }
+            };
+
+            currentDrawFn = function() {
+                gl.uniform1i(uUseInstance, 0);
+                for (let i = 0; i < COUNT; i++) {
+                    const p = positions[i];
+                    const mat = mat4.create();
+                    mat4.translate(mat, mat, vec3.fromValues(p.x, p.y, p.z));
+                    mat4.rotateY(mat, mat, WIND_ANGLE_Y);
+                    mat4.rotateZ(mat, mat, WIND_ANGLE_Z);
+                    gl.uniformMatrix4fv(uModelMatrix, false, mat);
+                    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+                }
+            };
+        }
+
+        
+        function setMode(instancing) {
+            useInstancing = instancing;
+            document.getElementById('mode').textContent = instancing ? 'Инстансинг ВКЛ' : 'Инстансинг ВЫКЛ';
+            document.getElementById('on').classList.toggle('active', instancing);
+            document.getElementById('off').classList.toggle('active', !instancing);
+
+            // Сброс статистики FPS
+            fpsHistory = [];
+            fpsMin = 60;
+            fpsMax = 60;
+
+            if (instancing) {
+                setupInstancingMode();
+            } else {
+                setupNonInstancingMode();
+            }
+        }
+
+        document.getElementById('on').addEventListener('click', () => setMode(true));
+        document.getElementById('off').addEventListener('click', () => setMode(false));
+
+        setMode(true);
+
+        
+        let prevTime = performance.now();
+
+        function animate() {
+            const now = performance.now();
+            let dt = (now - prevTime) / 1000;
+            if (dt > 0.03) dt = 0.03;
+            prevTime = now;
+
+            updateFPS(now);
+
+            if (currentUpdateFn) currentUpdateFn(dt);
+
+            gl.clearColor(0.04, 0.04, 0.1, 1.0); 
+            gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+            gl.enable(gl.DEPTH_TEST);
+            gl.depthMask(false);
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+            gl.useProgram(program);
+            gl.uniformMatrix4fv(uViewMatrix, false, viewMatrix);
+            gl.uniformMatrix4fv(uProjectionMatrix, false, projMatrix);
+            gl.uniform1i(uTexture, 0);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, dropTex);
+
+            // Привязываем геометрию quad
+            gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
+            gl.enableVertexAttribArray(aPosition);
+            gl.vertexAttribPointer(aPosition, 2, gl.FLOAT, false, 0, 0);
+
+            if (currentDrawFn) currentDrawFn();
+
+            requestAnimationFrame(animate);
+        }
+
+        animate();
+    })();
+    </script>
+</body>
+</html>

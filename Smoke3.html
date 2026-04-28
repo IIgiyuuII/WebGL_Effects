@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <title>Дым - WebGL + glMatrix</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: black; }
+        canvas { display: block; }
+    </style>
+    
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/gl-matrix/2.8.1/gl-matrix-min.js"></script>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+    (function() {
+        
+        const COUNT = 300;
+        const EMITTER_W = 6, EMITTER_H = 1, EMITTER_D = 4;
+        const RISE_BASE = 1.2, RISE_VAR = 0.6;
+        const DRIFT = 0.3;
+        const SIZE_BASE = 3.8, SIZE_VAR = 3.2;
+        const LIFE_MIN = 3.0, LIFE_MAX = 5.0;
+        const COLOR = [0.8, 0.8, 0.867]; 
+
+        
+        const canvas = document.getElementById('c');
+        const gl = canvas.getContext('webgl', { antialias: true, alpha: false });
+        if (!gl) {
+            alert('Ваш браузер не поддерживает WebGL');
+            return;
+        }
+
+        
+        const vsSource = `
+            attribute vec3 a_position;
+            attribute float a_size;
+            attribute float a_alpha;
+            varying float v_alpha;
+            uniform mat4 u_viewMatrix;
+            uniform mat4 u_projectionMatrix;
+            void main() {
+                vec4 mvPosition = u_viewMatrix * vec4(a_position, 1.0);
+                gl_Position = u_projectionMatrix * mvPosition;
+                gl_PointSize = a_size * (300.0 / -mvPosition.z);
+                v_alpha = a_alpha;
+            }
+        `;
+        const fsSource = `
+            precision mediump float;
+            varying float v_alpha;
+            uniform sampler2D u_texture;
+            uniform vec3 u_color;
+            void main() {
+                vec4 tex = texture2D(u_texture, gl_PointCoord);
+                gl_FragColor = vec4(u_color, tex.a * v_alpha);
+            }
+        `;
+
+        function createShader(gl, type, source) {
+            const shader = gl.createShader(type);
+            gl.shaderSource(shader, source);
+            gl.compileShader(shader);
+            if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+                console.error(gl.getShaderInfoLog(shader));
+                gl.deleteShader(shader);
+                return null;
+            }
+            return shader;
+        }
+
+        const vertShader = createShader(gl, gl.VERTEX_SHADER, vsSource);
+        const fragShader = createShader(gl, gl.FRAGMENT_SHADER, fsSource);
+        const program = gl.createProgram();
+        gl.attachShader(program, vertShader);
+        gl.attachShader(program, fragShader);
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+            console.error(gl.getProgramInfoLog(program));
+            return;
+        }
+        gl.useProgram(program);
+
+        const aPosition = gl.getAttribLocation(program, 'a_position');
+        const aSize     = gl.getAttribLocation(program, 'a_size');
+        const aAlpha    = gl.getAttribLocation(program, 'a_alpha');
+        const uViewMatrix       = gl.getUniformLocation(program, 'u_viewMatrix');
+        const uProjectionMatrix = gl.getUniformLocation(program, 'u_projectionMatrix');
+        const uTexture          = gl.getUniformLocation(program, 'u_texture');
+        const uColor            = gl.getUniformLocation(program, 'u_color');
+
+        
+        const positionBuffer = gl.createBuffer();
+        const sizeBuffer = gl.createBuffer();
+        const alphaBuffer = gl.createBuffer();
+
+        
+        const texture = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE,
+                      new Uint8Array([255, 255, 255, 255]));
+        
+        const image = new Image();
+        image.onload = function() {
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            console.log('Текстура cloud.png загружена');
+        };
+        image.onerror = function() {
+            console.error('Не удалось загрузить cloud.png. Анимация не запущена.');
+        };
+        image.src = 'cloud.png';
+
+        
+        const pos = [];
+        const vel = [];
+        const life = [];
+        const maxLife = [];
+        const baseSize = [];
+
+        for (let i = 0; i < COUNT; i++) {
+            pos.push([
+                (Math.random() - 0.5) * EMITTER_W,
+                Math.random() * EMITTER_H,
+                (Math.random() - 0.5) * EMITTER_D
+            ]);
+            vel.push([
+                (Math.random() - 0.5) * DRIFT,
+                RISE_BASE + Math.random() * RISE_VAR,
+                (Math.random() - 0.5) * DRIFT
+            ]);
+            maxLife.push(LIFE_MIN + Math.random() * (LIFE_MAX - LIFE_MIN));
+            baseSize.push(SIZE_BASE + Math.random() * SIZE_VAR);
+            life.push(Math.random());
+        }
+
+        const posArray = new Float32Array(COUNT * 3);
+        const sizeArray = new Float32Array(COUNT);
+        const alphaArray = new Float32Array(COUNT);
+
+        
+        const viewMatrix = mat4.create();
+        const projMatrix = mat4.create();
+
+        let yaw = 0.5, pitch = 0.3, dist = 12;
+        const target = vec3.fromValues(0, 2, 0);
+
+        function updateCamera() {
+            const eyeX = target[0] + Math.sin(yaw) * Math.cos(pitch) * dist;
+            const eyeY = target[1] + Math.sin(pitch) * dist;
+            const eyeZ = target[2] + Math.cos(yaw) * Math.cos(pitch) * dist;
+            mat4.lookAt(viewMatrix, 
+                        vec3.fromValues(eyeX, eyeY, eyeZ),
+                        target,
+                        vec3.fromValues(0, 1, 0));
+        }
+
+        function resize() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            gl.viewport(0, 0, canvas.width, canvas.height);
+            const aspect = canvas.width / canvas.height;
+            mat4.perspective(projMatrix, Math.PI / 3, aspect, 0.1, 100);
+        }
+        window.addEventListener('resize', resize);
+
+        
+        let isDown = false, lastX, lastY;
+        canvas.addEventListener('mousedown', (e) => {
+            isDown = true;
+            lastX = e.clientX;
+            lastY = e.clientY;
+        });
+        window.addEventListener('mouseup', () => { isDown = false; });
+        window.addEventListener('mousemove', (e) => {
+            if (!isDown) return;
+            const dx = e.clientX - lastX;
+            const dy = e.clientY - lastY;
+            yaw += dx * 0.01;
+            pitch -= dy * 0.01;
+            pitch = Math.max(-1.4, Math.min(1.4, pitch));
+            updateCamera();
+            lastX = e.clientX;
+            lastY = e.clientY;
+        });
+        canvas.addEventListener('wheel', (e) => {
+            e.preventDefault();
+            dist += e.deltaY * 0.01;
+            dist = Math.max(4, Math.min(25, dist));
+            updateCamera();
+        }, { passive: false });
+
+        
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthMask(false);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+        gl.uniform1i(uTexture, 0);
+        gl.uniform3fv(uColor, COLOR);
+        gl.activeTexture(gl.TEXTURE0);
+
+        
+        let lastTime = performance.now();
+
+        function animate() {
+            const now = performance.now();
+            let dt = (now - lastTime) / 1000;
+            if (dt > 0.03) dt = 0.03;
+            lastTime = now;
+
+            
+            for (let i = 0; i < COUNT; i++) {
+                pos[i][0] += vel[i][0] * dt;
+                pos[i][1] += vel[i][1] * dt;
+                pos[i][2] += vel[i][2] * dt;
+
+                life[i] += dt / maxLife[i];
+                if (life[i] >= 1.0) {
+                    pos[i][0] = (Math.random() - 0.5) * EMITTER_W;
+                    pos[i][1] = 0.0;
+                    pos[i][2] = (Math.random() - 0.5) * EMITTER_D;
+                    vel[i][0] = (Math.random() - 0.5) * DRIFT;
+                    vel[i][1] = RISE_BASE + Math.random() * RISE_VAR;
+                    vel[i][2] = (Math.random() - 0.5) * DRIFT;
+                    maxLife[i] = LIFE_MIN + Math.random() * (LIFE_MAX - LIFE_MIN);
+                    life[i] = 0.0;
+                }
+
+                const idx3 = i * 3;
+                posArray[idx3]     = pos[i][0];
+                posArray[idx3 + 1] = pos[i][1];
+                posArray[idx3 + 2] = pos[i][2];
+
+                const t = life[i];
+                const scale = Math.sin(t * Math.PI);
+                sizeArray[i]  = baseSize[i] * (0.6 + 0.8 * scale);
+                alphaArray[i] = Math.sin(t * Math.PI) * 0.5;
+            }
+
+            
+            gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
+            gl.bufferData(gl.ARRAY_BUFFER, posArray, gl.DYNAMIC_DRAW);
+            gl.bindBuffer(gl.ARRAY_BUFFER, sizeBuffer);
+            gl.bufferData(gl.ARRAY_BUFFER, sizeArray, gl.DYNAMIC_DRAW);
+            gl.bindBuffer(gl.ARRAY_BUFFER, alphaBuffer);
+            gl.bufferData(gl.ARRAY_BUFFER, alphaArray, gl.DYNAMIC_DRAW);
+
+            gl.clearColor(0, 0, 0, 1);
+            gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+            gl.uniformMatrix4fv(uViewMatrix, false, viewMatrix);
+            gl.uniformMatrix4fv(uProjectionMatrix, false, projMatrix);
+
+            gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
+            gl.vertexAttribPointer(aPosition, 3, gl.FLOAT, false, 0, 0);
+            gl.enableVertexAttribArray(aPosition);
+
+            gl.bindBuffer(gl.ARRAY_BUFFER, sizeBuffer);
+            gl.vertexAttribPointer(aSize, 1, gl.FLOAT, false, 0, 0);
+            gl.enableVertexAttribArray(aSize);
+
+            gl.bindBuffer(gl.ARRAY_BUFFER, alphaBuffer);
+            gl.vertexAttribPointer(aAlpha, 1, gl.FLOAT, false, 0, 0);
+            gl.enableVertexAttribArray(aAlpha);
+
+            
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            gl.drawArrays(gl.POINTS, 0, COUNT);
+
+            requestAnimationFrame(animate);
+        }
+
+        
+        resize();
+        updateCamera();
+        
+        animate();
+    })();
+</script>
+</body>
+</html>
